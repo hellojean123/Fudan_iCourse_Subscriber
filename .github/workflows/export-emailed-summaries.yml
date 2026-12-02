@@ -1,0 +1,57 @@
+name: Temporary encrypted course-summary export
+
+on:
+  push:
+    branches:
+      - temp/secure-summary-export-20261202
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install database crypto dependency
+        run: python -m pip install pycryptodome
+
+      - name: Fetch encrypted database shards
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin "+refs/heads/data:refs/remotes/origin/data"
+          mkdir -p data/sharded/shards
+          git show origin/data:data/icourse-index.enc > data/sharded/icourse-index.enc
+          while IFS= read -r path; do
+            [[ -n "$path" ]] || continue
+            base="$(basename "$path")"
+            git show "origin/data:$path" > "data/sharded/shards/$base"
+          done < <(git ls-tree -r --name-only origin/data | grep '^data/shards/')
+
+      - name: Decrypt database in runner memory and reassemble
+        env:
+          STUID: ${{ secrets.STUID }}
+          UISPSW: ${{ secrets.UISPSW }}
+        run: python scripts/db_shard.py reassemble data/sharded data/icourse.db
+
+      - name: Export emailed summaries into an encrypted artifact
+        run: |
+          python scripts/export_emailed_summaries.py data/icourse.db scripts/export_public.pem /tmp/course-summaries.enc
+          rm -f data/icourse.db data/icourse.db-wal data/icourse.db-shm
+
+      - name: Upload encrypted artifact (1-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-emailed-course-summaries
+          path: /tmp/course-summaries.enc
+          if-no-files-found: error
+          retention-days: 1
