@@ -43,6 +43,20 @@ def send_export(archive: Path, manifest_path: Path) -> None:
         + "\n附件 ZIP 内含每门课程独立的 Markdown 文档和 manifest.json。"
         + "\n摘要正文来自数据库原文，没有重新调用模型生成。"
     )
+    # Attach each requested Markdown document individually, plus a ZIP
+    # convenience bundle. The manifest contains only counts and date ranges.
+    for title, info in manifest["courses"].items():
+        filename = info["filename"]
+        md_path = manifest_path.parent / filename
+        if not md_path.is_file():
+            raise FileNotFoundError(f"Markdown document missing: {filename}")
+        message.add_attachment(
+            md_path.read_bytes(),
+            maintype="text",
+            subtype="markdown",
+            filename=filename,
+        )
+
     payload = archive.read_bytes()
     message.add_attachment(
         payload,
