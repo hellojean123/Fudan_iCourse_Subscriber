@@ -1,0 +1,81 @@
+name: Private course summary export
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: icourse-private-summary-export
+  cancel-in-progress: false
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install database crypto dependency
+        run: pip install pycryptodome pytest
+
+      - name: Test summary export logic before accessing private data
+        run: python -m pytest -q tests/test_export_course_summaries.py
+
+      - name: Fetch encrypted database shards
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin "+refs/heads/data:refs/remotes/origin/data"
+          git cat-file -e origin/data:data/icourse-index.enc
+          mkdir -p data/sharded/shards
+          git show origin/data:data/icourse-index.enc > data/sharded/icourse-index.enc
+          shard_paths="$(git ls-tree -r --name-only origin/data | grep '^data/shards/.*\.db\.gz\.enc$' || true)"
+          if [ -z "$shard_paths" ]; then
+            echo "::error::No encrypted database shards found on data branch."
+            exit 1
+          fi
+          while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            git show "origin/data:$path" > "data/sharded/shards/$(basename "$path")"
+          done <<< "$shard_paths"
+          echo "[Export] Encrypted database shards fetched."
+
+      - name: Reassemble database in runner memory
+        env:
+          STUID: ${{ secrets.STUID }}
+          UISPSW: ${{ secrets.UISPSW }}
+        run: |
+          set -euo pipefail
+          python scripts/db_shard.py reassemble data/sharded data/icourse.db
+          echo "[Export] Database reassembled; no database content printed."
+
+      - name: Export Markdown files
+        run: |
+          set -euo pipefail
+          python scripts/export_course_summaries.py \
+            --db data/icourse.db \
+            --output-dir private_export \
+            --archive private_export/course-summaries.zip
+
+      - name: Send ZIP privately to configured receiver
+        env:
+          SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
+        run: |
+          set -euo pipefail
+          python scripts/email_course_export.py \
+            --archive private_export/course-summaries.zip \
+            --manifest private_export/manifest.json
+
+      - name: Remove decrypted database and export files
+        if: always()
+        run: |
+          rm -rf data private_export
+          echo "[Export] Temporary decrypted files removed."
